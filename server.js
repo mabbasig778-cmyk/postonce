@@ -8,10 +8,11 @@ const crypto = require('crypto');
 const app = express();
 app.use(express.urlencoded({ extended: false }));
 
-const UPLOADS = path.join(__dirname, 'uploads');
-const TMP = path.join(__dirname, 'tmp');
-const DATA = path.join(__dirname, 'data');
-[UPLOADS, TMP, DATA].forEach((d) => fs.mkdirSync(d, { recursive: true }));
+// DATA_DIR can point at a Railway volume so accounts and schedules survive redeploys
+const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
+const UPLOADS = path.join(DATA, 'uploads');
+const TMP = path.join(DATA, 'tmp');
+[DATA, UPLOADS, TMP].forEach((d) => fs.mkdirSync(d, { recursive: true }));
 app.use('/uploads', express.static(UPLOADS));
 
 const upload = multer({
@@ -25,16 +26,61 @@ const upload = multer({
 // Settings come from environment variables (set them on your host, never in this file)
 const PASSWORD = process.env.APP_PASSWORD;
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
-let ACCOUNTS = [];
+const META_APP_ID = process.env.META_APP_ID;
+const META_APP_SECRET = process.env.META_APP_SECRET;
+const IG_CONFIG_ID = process.env.IG_CONFIG_ID;
+const GRAPH_VERSION = 'v21.0';
+const API = 'https://graph.facebook.com/' + GRAPH_VERSION;
+
+let ENV_ACCOUNTS = [];
 try {
-  ACCOUNTS = JSON.parse(process.env.ACCOUNTS || '[]');
+  ENV_ACCOUNTS = JSON.parse(process.env.ACCOUNTS || '[]');
 } catch (e) {
   console.error('ACCOUNTS is not valid JSON');
 }
-const API = 'https://graph.facebook.com/v21.0';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const authed = (pw) => Boolean(PASSWORD) && pw === PASSWORD;
+
+// ---------- connected accounts (tokens are encrypted on disk) ----------
+const KEY = crypto.createHash('sha256').update('postonce:' + (META_APP_SECRET || '')).digest();
+const ACCOUNTS_FILE = path.join(DATA, 'accounts.enc');
+
+function encrypt(text) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', KEY, iv);
+  const enc = Buffer.concat([c.update(text, 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), enc]).toString('base64');
+}
+function decrypt(b64) {
+  const buf = Buffer.from(b64, 'base64');
+  const d = crypto.createDecipheriv('aes-256-gcm', KEY, buf.subarray(0, 12));
+  d.setAuthTag(buf.subarray(12, 28));
+  return Buffer.concat([d.update(buf.subarray(28)), d.final()]).toString('utf8');
+}
+
+let connected = [];
+try {
+  if (META_APP_SECRET && fs.existsSync(ACCOUNTS_FILE)) {
+    connected = JSON.parse(decrypt(fs.readFileSync(ACCOUNTS_FILE, 'utf8')));
+  }
+} catch (e) {
+  console.error('Could not read saved accounts');
+}
+function saveConnected() {
+  if (!META_APP_SECRET) return;
+  try {
+    fs.writeFileSync(ACCOUNTS_FILE, encrypt(JSON.stringify(connected)));
+  } catch (e) {
+    console.error('Could not save accounts');
+  }
+}
+function getAccounts() {
+  const map = new Map();
+  ENV_ACCOUNTS.forEach((a) => map.set(String(a.id), { ...a, id: String(a.id), source: 'env' }));
+  connected.forEach((a) => map.set(String(a.id), { ...a, source: 'connected' }));
+  return [...map.values()];
+}
 
 // ---------- jobs (immediate and scheduled) ----------
 const jobs = new Map();
@@ -135,7 +181,7 @@ async function execJob(job) {
   job.note = 'Starting...';
   saveScheduled();
   const mediaUrl = `${PUBLIC_URL}/uploads/${job.name}`;
-  for (const acc of ACCOUNTS) {
+  for (const acc of getAccounts()) {
     job.note = 'Posting to ' + acc.name + '...';
     try {
       const link = await postToAccount(acc, mediaUrl, job.caption, job.isVideo);
@@ -167,7 +213,7 @@ setInterval(() => {
   }
 }, 20000);
 
-// ---------- routes ----------
+// ---------- routes: posting ----------
 app.post(
   '/post',
   (req, res, next) => {
@@ -188,6 +234,7 @@ app.post(
     if (!authed(req.body.password)) return fail(401, 'Wrong password');
     if (!req.file) return fail(400, 'Please choose a photo or video');
     if (!PUBLIC_URL) return fail(500, 'PUBLIC_URL is not set');
+    if (!getAccounts().length) return fail(400, 'No accounts yet. Connect an account first.');
 
     const isVideo = req.file.mimetype.startsWith('video/');
     const isImage = req.file.mimetype.startsWith('image/');
@@ -247,6 +294,95 @@ app.post('/scheduled/cancel', (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------- routes: accounts and Connect button ----------
+const states = new Map();
+
+app.post('/accounts/list', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  // Tokens are never sent to the browser
+  res.json({ items: getAccounts().map((a) => ({ id: a.id, name: a.name, source: a.source })) });
+});
+
+app.post('/accounts/remove', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  const before = connected.length;
+  connected = connected.filter((a) => String(a.id) !== String(req.body.id));
+  if (connected.length === before) {
+    return res.status(404).json({ error: 'Only accounts added with the Connect button can be removed here' });
+  }
+  saveConnected();
+  res.json({ ok: true });
+});
+
+app.post('/connect/start', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  if (!META_APP_ID || !META_APP_SECRET || !IG_CONFIG_ID || !PUBLIC_URL) {
+    return res.status(500).json({
+      error: 'Connect is not set up yet. Add META_APP_ID, META_APP_SECRET and IG_CONFIG_ID in Railway.',
+    });
+  }
+  const state = crypto.randomBytes(16).toString('hex');
+  states.set(state, Date.now() + 10 * 60 * 1000);
+  const url =
+    'https://www.facebook.com/' + GRAPH_VERSION + '/dialog/oauth?' +
+    new URLSearchParams({
+      client_id: META_APP_ID,
+      config_id: IG_CONFIG_ID,
+      redirect_uri: PUBLIC_URL + '/connect/callback',
+      response_type: 'code',
+      state,
+    }).toString();
+  res.json({ url });
+});
+
+app.get('/connect/callback', async (req, res) => {
+  const { code, state, error } = req.query;
+  const expires = states.get(state);
+  states.delete(state);
+  if (!expires || expires < Date.now()) return res.redirect('/?connect=expired');
+  if (error || !code) return res.redirect('/?connect=cancelled');
+
+  try {
+    const tr = await fetch(
+      API + '/oauth/access_token?' +
+        new URLSearchParams({
+          client_id: META_APP_ID,
+          client_secret: META_APP_SECRET,
+          redirect_uri: PUBLIC_URL + '/connect/callback',
+          code: String(code),
+        }).toString()
+    );
+    const tj = await tr.json();
+    if (!tr.ok || tj.error || !tj.access_token) {
+      throw new Error((tj.error && tj.error.message) || 'Token exchange failed');
+    }
+    const token = tj.access_token;
+
+    const ar = await fetch(
+      API + '/me/assigned_instagram_accounts?' +
+        new URLSearchParams({ fields: 'id,username', access_token: token }).toString()
+    );
+    const aj = await ar.json();
+    if (!ar.ok || aj.error) throw new Error((aj.error && aj.error.message) || 'Could not read accounts');
+
+    const list = aj.data || [];
+    if (!list.length) return res.redirect('/?connect=none');
+
+    list.forEach((a) => {
+      const entry = { id: String(a.id), name: a.username || String(a.id), token };
+      const i = connected.findIndex((c) => String(c.id) === entry.id);
+      if (i >= 0) connected[i] = entry;
+      else connected.push(entry);
+    });
+    saveConnected();
+    res.redirect('/?connect=ok&n=' + list.length);
+  } catch (e) {
+    console.error('Connect failed:', e.message);
+    res.redirect('/?connect=failed');
+  }
+});
+
+// ---------- page ----------
 app.get('/', (req, res) => {
   res.send(`<!doctype html>
 <html lang="en"><head>
@@ -256,12 +392,13 @@ app.get('/', (req, res) => {
 <style>
   body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:20px;background:#fafafa;color:#111}
   h1{font-size:22px}
+  h2{font-size:18px;margin-top:0}
   input,textarea,button{width:100%;box-sizing:border-box;font-size:16px;padding:12px;margin:6px 0 14px;border:1px solid #ccc;border-radius:8px}
   button{background:#0866ff;color:#fff;border:0;font-weight:600}
   button:disabled{opacity:.5}
-  button.alt{background:#fff;color:#0866ff;border:1px solid #0866ff}
-  button.small{width:auto;padding:6px 12px;margin:0;font-size:14px;background:#b00020}
-  #out div,#sch div{padding:8px 0}
+  button.alt{background:#fff;color:#0866ff;border:1px solid #0866ff;margin:6px 0}
+  button.small{width:auto;padding:6px 12px;margin:0 0 0 8px;font-size:14px;background:#b00020}
+  #out div,#sch div,#acc div{padding:8px 0}
   .ok{color:#0a7a2f}.bad{color:#b00020}
   #pv img,#pv video{max-width:100%;border-radius:8px;margin-bottom:10px}
   small{color:#555}
@@ -285,13 +422,22 @@ app.get('/', (req, res) => {
 </form>
 <div id="out"></div>
 <hr>
+<h2>Accounts</h2>
+<small>Enter your password above first.</small>
+<button class="alt" id="connect" type="button">Connect Instagram account</button>
+<button class="alt" id="showacc" type="button">Show accounts</button>
+<div id="accmsg"></div>
+<div id="acc"></div>
+<hr>
+<h2>Scheduled posts</h2>
 <button class="alt" id="showsch" type="button">Show scheduled posts</button>
 <div id="sch"></div>
 <script>
-var f=document.getElementById('f'),out=document.getElementById('out'),b=document.getElementById('b'),pv=document.getElementById('pv'),pw=document.getElementById('pw'),when=document.getElementById('when'),sch=document.getElementById('sch');
+var f=document.getElementById('f'),out=document.getElementById('out'),b=document.getElementById('b'),pv=document.getElementById('pv'),pw=document.getElementById('pw'),when=document.getElementById('when'),sch=document.getElementById('sch'),acc=document.getElementById('acc'),accmsg=document.getElementById('accmsg');
 function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
 function line(msg,cls){var d=document.createElement('div');if(cls)d.className=cls;d.textContent=msg;out.appendChild(d)}
 function show(msg,cls){out.innerHTML='';line(msg,cls)}
+function post(url,data){return fetch(url,{method:'POST',body:new URLSearchParams(data)}).then(function(r){return r.json()})}
 f.media.addEventListener('change',function(){
   pv.innerHTML='';
   var x=f.media.files[0];if(!x)return;
@@ -364,8 +510,7 @@ async function loadScheduled(){
   if(!pw.value){sch.textContent='Enter your password above first.';return}
   sch.textContent='Loading...';
   try{
-    var r=await fetch('/scheduled/list',{method:'POST',body:new URLSearchParams({password:pw.value})});
-    var j=await r.json();
+    var j=await post('/scheduled/list',{password:pw.value});
     sch.innerHTML='';
     if(j.error){sch.textContent=j.error;return}
     if(!j.items.length){sch.textContent='No scheduled posts.';return}
@@ -374,17 +519,11 @@ async function loadScheduled(){
       d.textContent=(it.isVideo?'Video':'Photo')+' - '+new Date(it.runAt).toLocaleString()+' - '+it.caption+' ';
       var c=document.createElement('button');c.type='button';c.className='small';c.textContent='Cancel';
       c.addEventListener('click',async function(){
-        await fetch('/scheduled/cancel',{method:'POST',body:new URLSearchParams({password:pw.value,id:it.id})});
+        await post('/scheduled/cancel',{password:pw.value,id:it.id});
         loadScheduled();
       });
       d.appendChild(c);sch.appendChild(d);
     });
   }catch(err){sch.textContent='Could not load. Try again.'}
 }
-document.getElementById('showsch').addEventListener('click',loadScheduled);
-</script>
-</body></html>`);
-});
-
-const port = process.env.PORT || 3000;
-app.listen(port, () => console.log('Running on port ' + port));
+async function loadAccounts()
