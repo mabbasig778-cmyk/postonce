@@ -21,7 +21,7 @@ try {
 } catch (e) {
   console.error('ACCOUNTS is not valid JSON');
 }
-const API = 'https://graph.instagram.com/v21.0';
+const API = 'https://graph.facebook.com/v21.0';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
