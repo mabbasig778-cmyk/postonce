@@ -526,4 +526,58 @@ async function loadScheduled(){
     });
   }catch(err){sch.textContent='Could not load. Try again.'}
 }
-async function loadAccounts()
+async function loadAccounts(){
+  if(!pw.value){acc.textContent='Enter your password above first.';return}
+  acc.textContent='Loading...';
+  try{
+    var j=await post('/accounts/list',{password:pw.value});
+    acc.innerHTML='';
+    if(j.error){acc.textContent=j.error;return}
+    if(!j.items.length){acc.textContent='No accounts yet. Tap Connect Instagram account.';return}
+    j.items.forEach(function(it){
+      var d=document.createElement('div');
+      d.textContent=it.name+(it.source==='env'?' (set in Railway)':'')+' ';
+      if(it.source==='connected'){
+        var c=document.createElement('button');c.type='button';c.className='small';c.textContent='Remove';
+        c.addEventListener('click',async function(){
+          if(!confirm('Remove '+it.name+' from this site?'))return;
+          await post('/accounts/remove',{password:pw.value,id:it.id});
+          loadAccounts();
+        });
+        d.appendChild(c);
+      }
+      acc.appendChild(d);
+    });
+  }catch(err){acc.textContent='Could not load. Try again.'}
+}
+document.getElementById('connect').addEventListener('click',async function(){
+  if(!pw.value){accmsg.textContent='Enter your password above first.';return}
+  accmsg.textContent='Opening Instagram login...';
+  try{
+    var j=await post('/connect/start',{password:pw.value});
+    if(j.error){accmsg.textContent=j.error;return}
+    window.location.href=j.url;
+  }catch(err){accmsg.textContent='Could not start. Try again.'}
+});
+document.getElementById('showacc').addEventListener('click',loadAccounts);
+document.getElementById('showsch').addEventListener('click',loadScheduled);
+(function(){
+  var p=new URLSearchParams(location.search),c=p.get('connect');
+  if(!c)return;
+  var msgs={
+    ok:'Account connected. Enter your password and tap Show accounts to see it.',
+    cancelled:'Connecting was cancelled.',
+    expired:'That connect attempt expired. Tap Connect again.',
+    none:'No Instagram account was shared. In the login window, choose your account and try again.',
+    failed:'Could not connect. Please try again.'
+  };
+  accmsg.textContent=msgs[c]||'';
+  accmsg.className=c==='ok'?'ok':'bad';
+  history.replaceState(null,'','/');
+})();
+</script>
+</body></html>`);
+});
+
+const port = process.env.PORT || 3000;
+app.listen(port, () => console.log('Running on port ' + port));
