@@ -4,11 +4,13 @@ const sharp = require('sharp');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
 
-// DATA_DIR can point at a Railway volume so accounts and schedules survive redeploys
+// DATA_DIR can point at a Railway volume so accounts, schedules and the queue survive redeploys
 const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOADS = path.join(DATA, 'uploads');
 const TMP = path.join(DATA, 'tmp');
@@ -29,8 +31,10 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
 const META_APP_ID = process.env.META_APP_ID;
 const META_APP_SECRET = process.env.META_APP_SECRET;
 const IG_CONFIG_ID = process.env.IG_CONFIG_ID;
+const DRIVE_API_KEY = process.env.DRIVE_API_KEY;
 const GRAPH_VERSION = 'v21.0';
 const API = 'https://graph.facebook.com/' + GRAPH_VERSION;
+const MAX_VIDEO_BYTES = 300 * 1024 * 1024;
 
 let ENV_ACCOUNTS = [];
 try {
@@ -213,6 +217,144 @@ setInterval(() => {
   }
 }, 20000);
 
+// ---------- daily video queue (Google Drive folder) ----------
+const QUEUE_FILE = path.join(DATA, 'queue.json');
+let queue = { enabled: false, folderId: '', time: '09:00', tz: 'UTC', caption: '', posted: [], lastRunDate: '', lastStatus: '' };
+try {
+  queue = { ...queue, ...JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8')) };
+} catch (e) {
+  /* no saved queue yet */
+}
+function saveQueue() {
+  try {
+    fs.writeFileSync(QUEUE_FILE, JSON.stringify(queue));
+  } catch (e) {
+    console.error('Could not save queue');
+  }
+}
+
+function extractFolderId(input) {
+  const s = String(input || '').trim();
+  const m = s.match(/folders\/([A-Za-z0-9_-]{10,})/) || s.match(/[?&]id=([A-Za-z0-9_-]{10,})/);
+  if (m) return m[1];
+  return /^[A-Za-z0-9_-]{10,}$/.test(s) ? s : '';
+}
+
+function nowIn(tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date());
+    const g = (t) => parts.find((p) => p.type === t).value;
+    return { date: g('year') + '-' + g('month') + '-' + g('day'), time: g('hour') + ':' + g('minute') };
+  } catch (e) {
+    const d = new Date().toISOString();
+    return { date: d.slice(0, 10), time: d.slice(11, 16) };
+  }
+}
+
+async function listDriveVideos() {
+  if (!DRIVE_API_KEY) throw new Error('DRIVE_API_KEY is not set in Railway');
+  if (!queue.folderId) throw new Error('Add your Google Drive folder first');
+  const params = new URLSearchParams({
+    q: "'" + queue.folderId + "' in parents and trashed=false and mimeType contains 'video/'",
+    fields: 'files(id,name,mimeType,size)',
+    orderBy: 'name',
+    pageSize: '1000',
+    key: DRIVE_API_KEY,
+  });
+  const r = await fetch('https://www.googleapis.com/drive/v3/files?' + params.toString());
+  const j = await r.json();
+  if (!r.ok || j.error) {
+    throw new Error('Google Drive: ' + ((j.error && j.error.message) || 'could not read the folder'));
+  }
+  return j.files || [];
+}
+
+function videoState(f) {
+  if (queue.posted.some((p) => p.id === f.id)) return 'posted';
+  if (f.mimeType !== 'video/mp4' && f.mimeType !== 'video/quicktime') return 'unsupported (use MP4)';
+  if (Number(f.size || 0) > MAX_VIDEO_BYTES) return 'too large (max 300 MB)';
+  return 'waiting';
+}
+
+async function downloadDriveFile(f) {
+  const ext = path.extname(f.name).toLowerCase() === '.mov' ? '.mov' : '.mp4';
+  const name = crypto.randomBytes(8).toString('hex') + ext;
+  const r = await fetch(
+    'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(f.id) + '?alt=media&key=' + encodeURIComponent(DRIVE_API_KEY)
+  );
+  if (!r.ok || !r.body) {
+    throw new Error('Could not download "' + f.name + '" from Google Drive. Check the folder is shared with anyone who has the link.');
+  }
+  await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(path.join(UPLOADS, name)));
+  return name;
+}
+
+let queueRunning = false;
+async function runQueueOnce() {
+  if (queueRunning) return;
+  queueRunning = true;
+  try {
+    if (!getAccounts().length) throw new Error('No Instagram accounts are connected');
+    if (!PUBLIC_URL) throw new Error('PUBLIC_URL is not set');
+    const files = await listDriveVideos();
+    const next = files.find((f) => videoState(f) === 'waiting');
+    if (!next) {
+      queue.lastStatus = 'Queue is empty: every video has been posted.';
+      saveQueue();
+      return;
+    }
+    queue.lastStatus = 'Posting "' + next.name + '"...';
+    const name = await downloadDriveFile(next);
+    const caption = (queue.caption || '').replace(/\{name\}/g, next.name.replace(/\.[^.]+$/, ''));
+    const job = {
+      id: crypto.randomBytes(6).toString('hex'),
+      name,
+      isVideo: true,
+      caption,
+      runAt: Date.now(),
+      status: 'running',
+      done: false,
+      results: [],
+      note: 'Starting...',
+    };
+    jobs.set(job.id, job);
+    await execJob(job);
+    const ok = job.results.filter((r) => r.ok).length;
+    if (ok > 0) {
+      queue.posted.push({ id: next.id, name: next.name, at: new Date().toISOString(), ok, total: job.results.length });
+      queue.lastStatus = 'Posted "' + next.name + '" to ' + ok + ' of ' + job.results.length + ' accounts.';
+    } else {
+      const why = (job.results[0] && job.results[0].error) || 'unknown error';
+      queue.lastStatus = 'Could not post "' + next.name + '": ' + why + ' It will be tried again next time.';
+    }
+    saveQueue();
+  } catch (e) {
+    queue.lastStatus = 'Problem: ' + e.message;
+    saveQueue();
+  } finally {
+    queueRunning = false;
+  }
+}
+
+// Once a minute: if daily posting is on, the time has passed and nothing has run today, post the next video
+setInterval(() => {
+  if (!queue.enabled || queueRunning) return;
+  const n = nowIn(queue.tz);
+  if (n.time >= queue.time && queue.lastRunDate !== n.date) {
+    queue.lastRunDate = n.date;
+    saveQueue();
+    runQueueOnce();
+  }
+}, 60 * 1000);
+
 // ---------- routes: posting ----------
 app.post(
   '/post',
@@ -292,6 +434,77 @@ app.post('/scheduled/cancel', (req, res) => {
   fs.unlink(path.join(UPLOADS, job.name), () => {});
   saveScheduled();
   res.json({ ok: true });
+});
+
+// ---------- routes: daily queue ----------
+app.post('/queue/get', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  res.json({
+    configured: Boolean(DRIVE_API_KEY),
+    persistent: Boolean(process.env.DATA_DIR),
+    enabled: queue.enabled,
+    folderId: queue.folderId,
+    time: queue.time,
+    caption: queue.caption,
+    lastStatus: queue.lastStatus,
+    postedCount: queue.posted.length,
+    running: queueRunning,
+  });
+});
+
+app.post('/queue/save', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  const folderInput = String(req.body.folder || '').trim();
+  const folderId = folderInput ? extractFolderId(folderInput) : '';
+  if (folderInput && !folderId) {
+    return res.status(400).json({ error: 'That does not look like a Google Drive folder link' });
+  }
+  const time = String(req.body.time || '');
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return res.status(400).json({ error: 'Choose a valid time' });
+
+  let tz = String(req.body.tz || 'UTC');
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+  } catch (e) {
+    tz = 'UTC';
+  }
+
+  if (folderId !== queue.folderId) queue.posted = []; // new folder means a new queue
+  queue.folderId = folderId;
+  queue.time = time;
+  queue.tz = tz;
+  queue.caption = String(req.body.caption || '').slice(0, 2000);
+  queue.enabled = req.body.enabled === '1';
+
+  // If the chosen time has already passed today, wait until tomorrow instead of posting immediately
+  const n = nowIn(tz);
+  if (n.time >= time) queue.lastRunDate = n.date;
+  saveQueue();
+  res.json({ ok: true });
+});
+
+app.post('/queue/list', async (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  try {
+    const files = await listDriveVideos();
+    let nextMarked = false;
+    const items = files.map((f) => {
+      const state = videoState(f);
+      const next = state === 'waiting' && !nextMarked;
+      if (next) nextMarked = true;
+      return { name: f.name, state, next };
+    });
+    res.json({ items });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/queue/run-now', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  if (queueRunning) return res.status(409).json({ error: 'A queue post is already running' });
+  res.json({ ok: true });
+  runQueueOnce();
 });
 
 // ---------- routes: accounts and Connect button ----------
@@ -398,12 +611,14 @@ app.get('/', (req, res) => {
   button:disabled{opacity:.5}
   button.alt{background:#fff;color:#0866ff;border:1px solid #0866ff;margin:6px 0}
   button.small{width:auto;padding:6px 12px;margin:0 0 0 8px;font-size:14px;background:#b00020}
-  #out div,#sch div,#acc div{padding:8px 0}
+  #out div,#sch div,#acc div,#qlist div{padding:8px 0}
   .ok{color:#0a7a2f}.bad{color:#b00020}
   #pv img,#pv video{max-width:100%;border-radius:8px;margin-bottom:10px}
   small{color:#555}
   a{color:#0866ff}
   hr{margin:24px 0;border:0;border-top:1px solid #ddd}
+  .row{display:flex;gap:8px;align-items:center;margin:6px 0 14px}
+  .row input{width:auto;margin:0}
 </style></head><body>
 <h1>Post to all accounts</h1>
 <form id="f">
@@ -422,6 +637,24 @@ app.get('/', (req, res) => {
 </form>
 <div id="out"></div>
 <hr>
+<h2>Daily video queue</h2>
+<small>Posts one video a day from a Google Drive folder, in file-name order, to all accounts.</small>
+<button class="alt" id="qload" type="button">Load queue</button>
+<div id="qmsg"></div>
+<div id="qbox" style="display:none">
+  <label>Google Drive folder link</label>
+  <input id="qfolder" placeholder="https://drive.google.com/drive/folders/...">
+  <label>Post every day at</label>
+  <input type="time" id="qtime" value="09:00">
+  <label>Caption (write {name} to use the file name)</label>
+  <textarea id="qcap" rows="3"></textarea>
+  <div class="row"><input type="checkbox" id="qon"><label for="qon">Daily posting is on</label></div>
+  <button id="qsave" type="button">Save queue settings</button>
+  <button class="alt" id="qnow" type="button">Post next video now</button>
+  <div id="qstatus"></div>
+  <div id="qlist"></div>
+</div>
+<hr>
 <h2>Accounts</h2>
 <small>Enter your password above first.</small>
 <button class="alt" id="connect" type="button">Connect Instagram account</button>
@@ -434,10 +667,12 @@ app.get('/', (req, res) => {
 <div id="sch"></div>
 <script>
 var f=document.getElementById('f'),out=document.getElementById('out'),b=document.getElementById('b'),pv=document.getElementById('pv'),pw=document.getElementById('pw'),when=document.getElementById('when'),sch=document.getElementById('sch'),acc=document.getElementById('acc'),accmsg=document.getElementById('accmsg');
+var qmsg=document.getElementById('qmsg'),qbox=document.getElementById('qbox'),qfolder=document.getElementById('qfolder'),qtime=document.getElementById('qtime'),qcap=document.getElementById('qcap'),qon=document.getElementById('qon'),qstatus=document.getElementById('qstatus'),qlist=document.getElementById('qlist');
 function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
 function line(msg,cls){var d=document.createElement('div');if(cls)d.className=cls;d.textContent=msg;out.appendChild(d)}
 function show(msg,cls){out.innerHTML='';line(msg,cls)}
 function post(url,data){return fetch(url,{method:'POST',body:new URLSearchParams(data)}).then(function(r){return r.json()})}
+function qsay(msg,cls){qmsg.textContent=msg;qmsg.className=cls||''}
 f.media.addEventListener('change',function(){
   pv.innerHTML='';
   var x=f.media.files[0];if(!x)return;
@@ -526,6 +761,56 @@ async function loadScheduled(){
     });
   }catch(err){sch.textContent='Could not load. Try again.'}
 }
+async function loadQueueList(){
+  qlist.textContent='Loading videos...';
+  try{
+    var j=await post('/queue/list',{password:pw.value});
+    qlist.innerHTML='';
+    if(j.error){qlist.textContent=j.error;qlist.className='bad';return}
+    qlist.className='';
+    if(!j.items.length){qlist.textContent='No videos found in that folder.';return}
+    j.items.forEach(function(it){
+      var d=document.createElement('div');
+      d.textContent=it.name+' - '+it.state+(it.next?' (next)':'');
+      if(it.next)d.className='ok';
+      qlist.appendChild(d);
+    });
+  }catch(err){qlist.textContent='Could not load the list. Try again.'}
+}
+async function loadQueue(){
+  if(!pw.value){qsay('Enter your password above first.','bad');return}
+  qsay('Loading...');
+  try{
+    var g=await post('/queue/get',{password:pw.value});
+    if(g.error){qsay(g.error,'bad');return}
+    qbox.style.display='block';
+    qfolder.value=g.folderId?('https://drive.google.com/drive/folders/'+g.folderId):'';
+    qtime.value=g.time;qcap.value=g.caption;qon.checked=g.enabled;
+    var notes=[];
+    if(!g.configured)notes.push('DRIVE_API_KEY is not set in Railway yet.');
+    if(!g.persistent)notes.push('Warning: no permanent storage (DATA_DIR is not set). After a redeploy the queue would start over and repost old videos.');
+    qsay(notes.join(' '),notes.length?'bad':'');
+    qstatus.textContent=(g.running?'Working... ':'')+(g.lastStatus||'No posts yet.')+' ('+g.postedCount+' posted so far)';
+    if(g.folderId&&g.configured)loadQueueList();
+  }catch(err){qsay('Could not load. Try again.','bad')}
+}
+document.getElementById('qload').addEventListener('click',loadQueue);
+document.getElementById('qsave').addEventListener('click',async function(){
+  try{
+    var j=await post('/queue/save',{password:pw.value,folder:qfolder.value,time:qtime.value,caption:qcap.value,enabled:qon.checked?'1':'0',tz:Intl.DateTimeFormat().resolvedOptions().timeZone});
+    if(j.error){qsay(j.error,'bad');return}
+    await loadQueue();
+    qsay('Saved.','ok');
+  }catch(err){qsay('Could not save. Try again.','bad')}
+});
+document.getElementById('qnow').addEventListener('click',async function(){
+  if(!confirm('Post the next video from the queue to all accounts now?'))return;
+  try{
+    var j=await post('/queue/run-now',{password:pw.value});
+    if(j.error){qsay(j.error,'bad');return}
+    qsay('Started. A video takes a few minutes. Tap Load queue again to see the result.','ok');
+  }catch(err){qsay('Could not start. Try again.','bad')}
+});
 async function loadAccounts(){
   if(!pw.value){acc.textContent='Enter your password above first.';return}
   acc.textContent='Loading...';
