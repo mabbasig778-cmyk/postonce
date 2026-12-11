@@ -350,7 +350,7 @@ function extractFolderId(input) {
   return /^[A-Za-z0-9_-]{10,}$/.test(s) ? s : '';
 }
 
-function nowIn(tz) {
+function nowIn(tz, at = Date.now()) {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: tz,
@@ -360,13 +360,38 @@ function nowIn(tz) {
       hour: '2-digit',
       minute: '2-digit',
       hourCycle: 'h23',
-    }).formatToParts(new Date());
+    }).formatToParts(new Date(at));
     const g = (t) => parts.find((p) => p.type === t).value;
     return { date: g('year') + '-' + g('month') + '-' + g('day'), time: g('hour') + ':' + g('minute') };
   } catch (e) {
-    const d = new Date().toISOString();
+    const d = new Date(at).toISOString();
     return { date: d.slice(0, 10), time: d.slice(11, 16) };
   }
+}
+
+function minutesOf(t) {
+  return parseInt(t.slice(0, 2), 10) * 60 + parseInt(t.slice(3, 5), 10);
+}
+// Describes when the next queue video goes out: state is off | due | waiting | next_day
+function queueSchedule(q, now = Date.now()) {
+  if (!q.enabled) return { state: 'off' };
+  const n = nowIn(q.tz, now);
+  const key = n.time >= q.time ? n.date : prevDate(n.date);
+  const minuteStart = now - (now % 60000);
+  const untilStart = (minutesOf(q.time) - minutesOf(n.time)) * 60000; // negative once today's start time has passed
+  if (q.cycleDate !== key) {
+    if (n.time >= q.time) return { state: 'due', nextAt: now, index: 1, total: q.perDay };
+    return { state: 'waiting', nextAt: minuteStart + untilStart, index: 1, total: q.perDay };
+  }
+  if (q.cycleCount < q.perDay) {
+    const dueAt = q.cycleCount === 0 ? now : q.lastPostAt + q.gap * 60 * 1000;
+    const index = q.cycleCount + 1;
+    if (dueAt <= now) return { state: 'due', nextAt: now, index, total: q.perDay };
+    return { state: 'waiting', nextAt: dueAt, index, total: q.perDay };
+  }
+  // today's videos are all done: the next cycle starts at the daily time
+  const nextStart = n.time < q.time ? minuteStart + untilStart : minuteStart + untilStart + 24 * 60 * 60 * 1000;
+  return { state: 'next_day', nextAt: nextStart, index: 1, total: q.perDay };
 }
 
 async function listDriveVideos(q) {
@@ -703,6 +728,9 @@ app.post('/queue/get', (req, res) => {
     lastStatus: q.lastStatus,
     postedCount: q.posted.length,
     running: queueBusy.has(c.id),
+    serverNow: Date.now(),
+    sched: queueSchedule(q),
+    accounts: getAccounts(c.id).map((a) => a.name),
   });
 });
 
@@ -738,16 +766,12 @@ app.post('/queue/save', (req, res) => {
   q.caption = String(req.body.caption || '').slice(0, 2000);
   q.enabled = req.body.enabled === '1';
 
-  // If today's start time has already passed and no cycle exists yet, wait until tomorrow instead of posting immediately
+  // If today's time has already passed and today's videos haven't started, they start right away (within a minute)
   const n = nowIn(tz);
   const key = n.time >= time ? n.date : prevDate(n.date);
-  if (q.cycleDate !== key && n.time >= time) {
-    q.cycleDate = key;
-    q.cycleCount = q.perDay;
-    q.lastPostAt = Date.now();
-  }
+  const startsNow = q.enabled && q.cycleDate !== key && n.time >= time;
   saveQueues();
-  res.json({ ok: true });
+  res.json({ ok: true, startsNow });
 });
 
 app.post('/queue/list', async (req, res) => {
@@ -955,6 +979,10 @@ app.get('/', (req, res) => {
   .url{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px;color:var(--primary);margin:3px 0 7px;text-decoration:none}
   .acts{display:flex;gap:6px}
   .empty{text-align:center;color:var(--muted);padding:18px 8px;font-size:14px}
+  .timer{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;border-radius:12px;padding:12px 14px;text-align:center}
+  .timer .tl{font-size:12px;opacity:.9}
+  .timer .tt{font-size:30px;font-weight:800;letter-spacing:1px;font-variant-numeric:tabular-nums;margin:2px 0}
+  .timer .ts{font-size:12px;opacity:.9}
   .switch{position:relative;width:44px;height:26px;flex:none}
   .switch input{opacity:0;width:0;height:0;position:absolute}
   .slider{position:absolute;inset:0;background:#c7cad6;border-radius:26px;transition:.2s;cursor:pointer}
@@ -1010,6 +1038,8 @@ app.get('/', (req, res) => {
 
   <section class="panel" id="tab-queue">
     <div class="card stack">
+      <div class="timer"><div class="tl" id="qtl">Next video in</div><div class="tt" id="qtt">--:--:--</div><div class="ts" id="qts">Unlock to see the timer</div></div>
+      <div class="muted" id="qacc"></div>
       <div><h2>Daily video queue</h2><div class="muted">Posts 1 to 3 videos a day from a Google Drive folder, in file-name order.</div></div>
       <div id="qmsg"></div>
       <div>
@@ -1124,7 +1154,7 @@ async function loadChannels(quiet){
     return true;
   }catch(err){if(!quiet)toast('Could not connect. Try again.','bad');return false}
 }
-function resetPanels(){out.innerHTML='';$('outcard').style.display='none';lklist.innerHTML='';acc.innerHTML='';sch.innerHTML='';qlist.innerHTML='';$('qlistcard').style.display='none';qmsg.innerHTML='';qstatus.textContent='';setBadge(0)}
+function resetPanels(){qInfo=null;$('qacc').textContent='';$('qtt').textContent='--:--:--';$('qtl').textContent='Next video in';$('qts').textContent='Unlock to see the timer';out.innerHTML='';$('outcard').style.display='none';lklist.innerHTML='';acc.innerHTML='';sch.innerHTML='';qlist.innerHTML='';$('qlistcard').style.display='none';qmsg.innerHTML='';qstatus.textContent='';setBadge(0)}
 async function unlock(){
   if(!needPw())return;
   var ok=await loadChannels();
@@ -1285,6 +1315,36 @@ $('clearposted').addEventListener('click',async function(){
 });
 
 /* ---------- queue ---------- */
+var qInfo=null,qOffset=0,qDueTimer=null;
+function pad2(n){return (n<10?'0':'')+n}
+function fmtLeft(ms){var t=Math.max(0,Math.floor(ms/1000));return pad2(Math.floor(t/3600))+':'+pad2(Math.floor((t%3600)/60))+':'+pad2(t%60)}
+function setTimer(g){qInfo=g;qOffset=g.serverNow-Date.now();var a=g.accounts||[];$('qacc').textContent=a.length?('Posts to '+a.length+' account'+(a.length===1?'':'s')+': '+a.map(function(n){return '@'+n}).join(', ')):'No accounts in this channel yet';drawTimer()}
+function drawTimer(){
+  var tl=$('qtl'),tt=$('qtt'),ts=$('qts');
+  if(!qInfo){return}
+  var s=qInfo.sched||{state:'off'};
+  if(qInfo.running){tl.textContent='Posting now';tt.textContent='...';ts.textContent='This takes a few minutes';return}
+  if(s.state==='off'){tl.textContent='Daily posting is off';tt.textContent='--:--:--';ts.textContent='Turn it on and tap Save to start';return}
+  var left=s.nextAt-(Date.now()+qOffset);
+  if(s.state==='due'||left<=0){
+    tl.textContent='Posting any moment';tt.textContent='00:00:00';ts.textContent='Video '+s.index+' of '+s.total+' for today';
+    if(!qDueTimer){qDueTimer=setTimeout(function(){qDueTimer=null;if(pw.value)refreshQueue()},10000)}
+    return;
+  }
+  tt.textContent=fmtLeft(left);
+  if(s.state==='next_day'){tl.textContent='Today is done. Next video in';ts.textContent='Starts at '+qtime.value+' ('+s.total+' per day)'}
+  else{tl.textContent=(s.index>1?'Next video in':'Video in');ts.textContent='Video '+s.index+' of '+s.total+' for today'}
+}
+setInterval(drawTimer,1000);
+async function refreshQueue(){
+  try{
+    var g=await post('/queue/get');
+    if(g.error)return;
+    qstatus.textContent=(g.running?'Working... ':'')+(g.lastStatus||'No posts yet.')+' ('+g.postedCount+' posted so far)';
+    setTimer(g);
+  }catch(err){}
+}
+setInterval(function(){if(currentTab==='queue'&&pw.value)refreshQueue()},30000);
 function syncGap(){qgapbox.style.display=qper.value==='1'?'none':'block'}
 qper.addEventListener('change',syncGap);syncGap();
 async function loadQueueList(){
@@ -1310,6 +1370,7 @@ async function loadQueue(){
     if(!g.configured)qmsg.appendChild(el('div','notice warn','DRIVE_API_KEY is not set in Railway yet.'));
     if(!g.persistent)qmsg.appendChild(el('div','notice warn','No permanent storage (DATA_DIR is not set). After a redeploy the queue would start over and repost old videos.'));
     qstatus.textContent=(g.running?'Working... ':'')+(g.lastStatus||'No posts yet.')+' ('+g.postedCount+' posted so far)';
+    setTimer(g);
     if(g.folderId&&g.configured)loadQueueList();else $('qlistcard').style.display='none';
   }catch(err){toast('Could not load the queue. Try again.','bad')}
 }
@@ -1318,7 +1379,7 @@ $('qsave').addEventListener('click',async function(){
   try{
     var j=await post('/queue/save',{folder:qfolder.value,time:qtime.value,perDay:qper.value,gap:qgap.value,caption:qcap.value,enabled:qon.checked?'1':'0',tz:Intl.DateTimeFormat().resolvedOptions().timeZone});
     if(j.error){toast(j.error,'bad');return}
-    await loadQueue();toast('Saved','ok');
+    await loadQueue();toast(j.startsNow?'Saved. Posting starts within a minute.':'Saved','ok');
   }catch(err){toast('Could not save. Try again.','bad')}
 });
 $('qnow').addEventListener('click',async function(){
