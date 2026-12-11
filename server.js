@@ -115,6 +115,29 @@ function getAccounts(channelId) {
   return channelId ? all.filter((a) => a.channel === channelId) : all;
 }
 
+// Add the accounts returned by an Instagram login to one channel.
+// Accounts that already exist stay in their own channel (only their token is refreshed), so nothing is moved by accident.
+function applyConnectedAccounts(list, token, channelId) {
+  const known = new Map(getAccounts().map((a) => [a.id, a]));
+  const chanName = (id) => (channels.find((c) => c.id === id) || { name: 'another channel' }).name;
+  let added = 0;
+  const existing = [];
+  list.forEach((a) => {
+    const id = String(a.id);
+    const name = a.username || id;
+    const ex = known.get(id);
+    if (!ex) {
+      connected.push({ id, name, token, channel: channelId });
+      known.set(id, { id, name, channel: channelId });
+      added++;
+      return;
+    }
+    existing.push({ name: ex.name || name, channelId: ex.channel, channelName: chanName(ex.channel) });
+    const i = connected.findIndex((c) => String(c.id) === id);
+    if (i >= 0) connected[i] = { ...connected[i], token }; // refresh the token, keep its channel
+  });
+  return { added, existing };
+}
 // ---------- posted links (the Instagram link of every post, per channel) ----------
 const LINKS_FILE = path.join(DATA, 'links.json');
 let links = [];
@@ -777,6 +800,22 @@ app.post('/accounts/remove', (req, res) => {
   res.json({ ok: true });
 });
 
+app.post('/accounts/move', (req, res) => {
+  if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
+  const to = channels.find((c) => c.id === String(req.body.to));
+  if (!to) return res.status(400).json({ error: 'Unknown channel' });
+  if (!META_APP_SECRET) return res.status(400).json({ error: 'META_APP_SECRET is needed to move accounts' });
+  const id = String(req.body.id);
+  const acc = getAccounts().find((a) => a.id === id);
+  if (!acc) return res.status(404).json({ error: 'Account not found' });
+  if (acc.channel === to.id) return res.json({ ok: true });
+  const i = connected.findIndex((c) => String(c.id) === id);
+  if (i >= 0) connected[i].channel = to.id;
+  else connected.push({ id, name: acc.name, token: acc.token, channel: to.id }); // account set in ACCOUNTS: keep its token, give it a channel
+  saveConnected();
+  res.json({ ok: true });
+});
+
 app.post('/connect/start', (req, res) => {
   if (!authed(req.body.password)) return res.status(401).json({ error: 'Wrong password' });
   const c = getChannel(req, res);
@@ -833,14 +872,17 @@ app.get('/connect/callback', async (req, res) => {
     const list = aj.data || [];
     if (!list.length) return res.redirect('/?connect=none');
 
-    list.forEach((a) => {
-      const entry = { id: String(a.id), name: a.username || String(a.id), token, channel: st.channel };
-      const i = connected.findIndex((c) => String(c.id) === entry.id);
-      if (i >= 0) connected[i] = entry; // reconnecting also moves the account to this channel
-      else connected.push(entry);
-    });
+    const result = applyConnectedAccounts(list, token, st.channel);
     saveConnected();
-    res.redirect('/?connect=ok&n=' + list.length);
+    if (result.added > 0) {
+      return res.redirect('/?connect=ok&n=' + result.added + '&skip=' + result.existing.length);
+    }
+    const who = result.existing
+      .slice(0, 4)
+      .map((e) => '@' + e.name + ' (' + e.channelName + ')')
+      .join(', ');
+    const elsewhere = result.existing.some((e) => e.channelId !== st.channel);
+    return res.redirect('/?connect=' + (elsewhere ? 'dup_other' : 'dup_here') + '&who=' + encodeURIComponent(who));
   } catch (e) {
     console.error('Connect failed:', e.message);
     res.redirect('/?connect=failed');
@@ -1037,9 +1079,9 @@ app.get('/', (req, res) => {
 var $=function(id){return document.getElementById(id)};
 var pw=$('pw'),chan=$('chan'),toastEl=$('toast'),media=$('media'),when=$('when'),b=$('b'),out=$('out'),pv=$('pv');
 var qper=$('qper'),qgap=$('qgap'),qgapbox=$('qgapbox'),qmsg=$('qmsg'),qfolder=$('qfolder'),qtime=$('qtime'),qcap=$('qcap'),qon=$('qon'),qstatus=$('qstatus'),qlist=$('qlist'),lklist=$('lklist'),acc=$('acc'),sch=$('sch');
-var currentTab='post',lkFilter='pending',lkItems=[],toastTimer=null;
+var currentTab='post',lkFilter='pending',lkItems=[],toastTimer=null,chanList=[];
 
-function toast(msg,type){toastEl.textContent=msg;toastEl.className='show '+(type||'');clearTimeout(toastTimer);toastTimer=setTimeout(function(){toastEl.className=''},3200)}
+function toast(msg,type){toastEl.textContent=msg;toastEl.className='show '+(type||'');clearTimeout(toastTimer);toastTimer=setTimeout(function(){toastEl.className=''},3200+Math.min(msg.length,200)*35)}
 function needPw(){if(!pw.value){toast('Enter your password first','bad');return false}return true}
 function post(url,data){data=data||{};data.password=pw.value;data.channel=chan.value;return fetch(url,{method:'POST',body:new URLSearchParams(data)}).then(function(r){return r.json()})}
 function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
@@ -1076,7 +1118,7 @@ async function loadChannels(quiet){
     if(j.error){if(!quiet)toast(j.error,'bad');return false}
     var saved='main';try{saved=localStorage.getItem('chan')||'main'}catch(e){}
     if(!j.items.some(function(c){return c.id===saved}))saved='main';
-    chan.innerHTML='';
+    chan.innerHTML='';chanList=j.items;
     j.items.forEach(function(c){var o=el('option','',c.name+' ('+c.accounts+')');o.value=c.id;chan.appendChild(o)});
     chan.value=saved;
     return true;
@@ -1300,6 +1342,26 @@ async function loadAccounts(){
     j.items.forEach(function(it){
       var row=el('div','row line');
       row.appendChild(el('div','grow','@'+it.name+(it.source==='env'?'  (set in Railway)':'')));
+      var mv=el('button','btn sm','Move');mv.type='button';
+      mv.addEventListener('click',function(){
+        var others=chanList.filter(function(c){return c.id!==chan.value});
+        if(!others.length){toast('Create another channel first','bad');return}
+        row.innerHTML='';
+        row.appendChild(el('div','grow','@'+it.name+' to:'));
+        var sel=el('select','in');sel.style.width='auto';sel.style.padding='6px 8px';sel.style.fontSize='14px';
+        others.forEach(function(c){var o=el('option','',c.name);o.value=c.id;sel.appendChild(o)});
+        row.appendChild(sel);
+        var go=el('button','btn sm ok','Move');go.type='button';
+        go.addEventListener('click',async function(){
+          var r=await post('/accounts/move',{id:it.id,to:sel.value});
+          if(r.error){toast(r.error,'bad');return}
+          toast('Moved','ok');loadAccounts();loadChannels(true);
+        });
+        var no=el('button','btn sm','Cancel');no.type='button';
+        no.addEventListener('click',loadAccounts);
+        row.appendChild(go);row.appendChild(no);
+      });
+      row.appendChild(mv);
       if(it.source==='connected'){
         var c=el('button','btn sm danger','Remove');c.type='button';
         c.addEventListener('click',async function(){
@@ -1347,8 +1409,11 @@ async function loadScheduled(){
 (function(){
   var p=new URLSearchParams(location.search),c=p.get('connect');
   if(!c)return;
+  var n=parseInt(p.get('n')||'0',10),skip=parseInt(p.get('skip')||'0',10),who=p.get('who')||'';
   var msgs={
-    ok:['Account connected. Enter your password and tap Unlock.','ok'],
+    ok:['Added '+n+' new account'+(n===1?'':'s')+'.'+(skip>0?' '+skip+' already existed and stayed in their own channel.':'')+' Enter your password and tap Unlock.','ok'],
+    dup_other:['Already added: '+who+'. An account can only be in one channel. Use Move in the Accounts tab to change it.','bad'],
+    dup_here:['Those accounts are already in this channel: '+who+'.','bad'],
     cancelled:['Connecting was cancelled.','bad'],
     expired:['That connect attempt expired. Try again.','bad'],
     none:['No Instagram account was shared. Choose an account in the login window and try again.','bad'],
