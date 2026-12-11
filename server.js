@@ -983,7 +983,7 @@ app.get('/', (req, res) => {
   .timer .tl{font-size:12px;opacity:.9}
   .timer .tt{font-size:30px;font-weight:800;letter-spacing:1px;font-variant-numeric:tabular-nums;margin:2px 0}
   .timer .ts{font-size:12px;opacity:.9}
-  .switch{position:relative;width:44px;height:26px;flex:none}
+  .switch{display:block;position:relative;width:44px;height:26px;flex:none;margin:0}
   .switch input{opacity:0;width:0;height:0;position:absolute}
   .slider{position:absolute;inset:0;background:#c7cad6;border-radius:26px;transition:.2s;cursor:pointer}
   .slider:before{content:"";position:absolute;height:20px;width:20px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
