@@ -15,6 +15,38 @@ const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOADS = path.join(DATA, 'uploads');
 const TMP = path.join(DATA, 'tmp');
 [DATA, UPLOADS, TMP].forEach((d) => fs.mkdirSync(d, { recursive: true }));
+
+// Save a file safely: write a temporary copy first, then swap it in. If the disk is full the old file stays intact.
+function writeFileSafe(file, text) {
+  const tmp = file + '.tmp';
+  try {
+    fs.writeFileSync(tmp, text);
+    try {
+      if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak'); // a spare copy of the last good version
+    } catch (e) {
+      /* the spare copy is optional */
+    }
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch (e2) {
+      /* nothing to remove */
+    }
+    throw e;
+  }
+}
+// Read a saved file; if it is damaged, fall back to the spare copy
+function readSafe(file, parse) {
+  for (const f of [file, file + '.bak']) {
+    try {
+      return parse(fs.readFileSync(f, 'utf8'));
+    } catch (e) {
+      /* try the next one */
+    }
+  }
+  throw new Error('unreadable: ' + file);
+}
 app.use('/uploads', express.static(UPLOADS));
 
 const upload = multer({
@@ -50,7 +82,7 @@ const authed = (pw) => Boolean(PASSWORD) && pw === PASSWORD;
 const CHANNELS_FILE = path.join(DATA, 'channels.json');
 let channels = [{ id: 'main', name: 'Main' }];
 try {
-  const saved = JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf8'));
+  const saved = readSafe(CHANNELS_FILE, JSON.parse);
   if (Array.isArray(saved) && saved.length) channels = saved;
 } catch (e) {
   /* first run */
@@ -58,7 +90,7 @@ try {
 if (!channels.some((c) => c.id === 'main')) channels.unshift({ id: 'main', name: 'Main' });
 function saveChannels() {
   try {
-    fs.writeFileSync(CHANNELS_FILE, JSON.stringify(channels));
+    writeFileSafe(CHANNELS_FILE, JSON.stringify(channels));
   } catch (e) {
     console.error('Could not save channels');
   }
@@ -93,7 +125,7 @@ function decrypt(b64) {
 let connected = [];
 try {
   if (META_APP_SECRET && fs.existsSync(ACCOUNTS_FILE)) {
-    connected = JSON.parse(decrypt(fs.readFileSync(ACCOUNTS_FILE, 'utf8')));
+    connected = readSafe(ACCOUNTS_FILE, (t) => JSON.parse(decrypt(t)));
   }
 } catch (e) {
   console.error('Could not read saved accounts');
@@ -101,7 +133,7 @@ try {
 function saveConnected() {
   if (!META_APP_SECRET) return;
   try {
-    fs.writeFileSync(ACCOUNTS_FILE, encrypt(JSON.stringify(connected)));
+    writeFileSafe(ACCOUNTS_FILE, encrypt(JSON.stringify(connected)));
   } catch (e) {
     console.error('Could not save accounts');
   }
@@ -142,14 +174,14 @@ function applyConnectedAccounts(list, token, channelId) {
 const LINKS_FILE = path.join(DATA, 'links.json');
 let links = [];
 try {
-  links = JSON.parse(fs.readFileSync(LINKS_FILE, 'utf8'));
+  links = readSafe(LINKS_FILE, JSON.parse);
 } catch (e) {
   /* no links yet */
 }
 function saveLinks() {
   if (links.length > 5000) links = links.slice(-5000);
   try {
-    fs.writeFileSync(LINKS_FILE, JSON.stringify(links));
+    writeFileSafe(LINKS_FILE, JSON.stringify(links));
   } catch (e) {
     console.error('Could not save links');
   }
@@ -171,7 +203,7 @@ function saveScheduled() {
     }
   }
   try {
-    fs.writeFileSync(JOBS_FILE, JSON.stringify(list));
+    writeFileSafe(JOBS_FILE, JSON.stringify(list));
   } catch (e) {
     console.error('Could not save scheduled posts');
   }
@@ -179,7 +211,7 @@ function saveScheduled() {
 
 function loadScheduled() {
   try {
-    const list = JSON.parse(fs.readFileSync(JOBS_FILE, 'utf8'));
+    const list = readSafe(JOBS_FILE, JSON.parse);
     for (const s of list) {
       if (fs.existsSync(path.join(UPLOADS, s.name))) {
         jobs.set(s.id, { ...s, channel: s.channel || 'main', status: 'scheduled', done: false, results: [], note: 'Scheduled' });
@@ -281,7 +313,7 @@ async function execJob(job) {
   job.done = true;
   job.status = 'done';
   job.note = 'Finished';
-  setTimeout(() => fs.unlink(path.join(UPLOADS, job.name), () => {}), 30 * 60 * 1000);
+  setTimeout(() => fs.unlink(path.join(UPLOADS, job.name), () => {}), 60 * 1000);
   setTimeout(() => jobs.delete(job.id), 2 * 60 * 60 * 1000);
 }
 
@@ -308,10 +340,10 @@ const GAPS = [30, 60, 120, 240, 360]; // allowed minutes between videos when pos
 const defaultQueue = () => ({ enabled: false, folderId: '', time: '09:00', tz: 'UTC', caption: '', posted: [], lastRunDate: '', lastStatus: '', perDay: 1, gap: 120, cycleDate: '', cycleCount: 0, lastPostAt: 0, startToday: false });
 let queues = {};
 try {
-  queues = JSON.parse(fs.readFileSync(QUEUES_FILE, 'utf8'));
+  queues = readSafe(QUEUES_FILE, JSON.parse);
 } catch (e) {
   try {
-    queues = { main: { ...defaultQueue(), ...JSON.parse(fs.readFileSync(OLD_QUEUE_FILE, 'utf8')) } };
+    queues = { main: { ...defaultQueue(), ...readSafe(OLD_QUEUE_FILE, JSON.parse) } };
   } catch (e2) {
     queues = {};
   }
@@ -342,7 +374,7 @@ function prevDate(d) {
 }
 function saveQueues() {
   try {
-    fs.writeFileSync(QUEUES_FILE, JSON.stringify(queues));
+    writeFileSafe(QUEUES_FILE, JSON.stringify(queues));
   } catch (e) {
     console.error('Could not save queues');
   }
@@ -475,16 +507,74 @@ function videoState(q, f) {
   return 'waiting';
 }
 
+function freeBytes() {
+  try {
+    const st = fs.statfsSync(DATA);
+    return Number(st.bavail) * Number(st.bsize);
+  } catch (e) {
+    return null; // not supported here
+  }
+}
+function freeMB() {
+  const b = freeBytes();
+  return b === null ? null : Math.round(b / 1048576);
+}
+
+// Remove leftover files. force=true (at startup) removes everything that no waiting or running post needs;
+// otherwise only files older than 45 minutes (temporary upload files: 30 minutes).
+function cleanupFiles(force) {
+  const keep = new Set();
+  for (const j of jobs.values()) {
+    if (j.status === 'scheduled' || j.status === 'running') keep.add(j.name);
+  }
+  const now = Date.now();
+  for (const [dir, maxAge] of [[UPLOADS, 45 * 60 * 1000], [TMP, 30 * 60 * 1000]]) {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch (e) {
+      continue;
+    }
+    for (const n of names) {
+      if (dir === UPLOADS && keep.has(n)) continue;
+      const f = path.join(dir, n);
+      try {
+        const st = fs.statSync(f);
+        if (st.isFile() && (force || now - st.mtimeMs > maxAge)) fs.unlinkSync(f);
+      } catch (e) {
+        /* already gone */
+      }
+    }
+  }
+}
+
 async function downloadDriveFile(f) {
   const ext = path.extname(f.name).toLowerCase() === '.mov' ? '.mov' : '.mp4';
   const name = crypto.randomBytes(8).toString('hex') + ext;
+  const need = Number(f.size || 0);
+  const margin = 25 * 1024 * 1024;
+  let free = freeBytes();
+  if (free !== null && need && free < need + margin) {
+    cleanupFiles(false);
+    free = freeBytes();
+    if (free !== null && free < need + margin) {
+      throw new Error('Not enough storage space on the Railway volume (' + Math.round(free / 1048576) + ' MB free, this video needs ' + Math.round(need / 1048576) + ' MB).');
+    }
+  }
   const r = await fetch(
     'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(f.id) + '?alt=media&key=' + encodeURIComponent(DRIVE_API_KEY)
   );
   if (!r.ok || !r.body) {
     throw new Error('Could not download "' + f.name + '" from Google Drive. Check the folder is shared with anyone who has the link.');
   }
-  await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(path.join(UPLOADS, name)));
+  const file = path.join(UPLOADS, name);
+  try {
+    await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(file));
+  } catch (e) {
+    fs.unlink(file, () => {}); // never leave a half-downloaded video behind
+    if (e && e.code === 'ENOSPC') throw new Error('The storage volume is full. Old files are cleaned automatically; try again in a few minutes.');
+    throw e;
+  }
   return name;
 }
 
@@ -786,6 +876,7 @@ app.post('/queue/get', (req, res) => {
     postedCount: q.posted.length,
     running: queueBusy.has(c.id),
     serverNow: Date.now(),
+    freeMB: freeMB(),
     sched: queueSchedule(q),
     accounts: getAccounts(c.id).map((a) => a.name),
   });
@@ -1106,6 +1197,7 @@ app.get('/', (req, res) => {
     <div class="card stack">
       <div class="timer"><div class="tl" id="qtl">Next video in</div><div class="tt" id="qtt">--:--:--</div><div class="ts" id="qts">Unlock to see the timer</div></div>
       <div class="muted" id="qacc"></div>
+      <div class="muted" id="qfree"></div>
       <div><h2>Daily video queue</h2><div class="muted">Posts 1 to 3 videos a day from a Google Drive folder, in file-name order.</div></div>
       <div id="qmsg"></div>
       <div>
@@ -1225,7 +1317,7 @@ async function loadChannels(quiet){
     return true;
   }catch(err){if(!quiet)toast('Could not connect. Try again.','bad');return false}
 }
-function resetPanels(){qInfo=null;$('qacc').textContent='';$('qtt').textContent='--:--:--';$('qtl').textContent='Next video in';$('qts').textContent='Unlock to see the timer';out.innerHTML='';$('outcard').style.display='none';lklist.innerHTML='';acc.innerHTML='';sch.innerHTML='';qlist.innerHTML='';$('qlistcard').style.display='none';qmsg.innerHTML='';qstatus.textContent='';setBadge(0)}
+function resetPanels(){qInfo=null;$('qfree').textContent='';$('qacc').textContent='';$('qtt').textContent='--:--:--';$('qtl').textContent='Next video in';$('qts').textContent='Unlock to see the timer';out.innerHTML='';$('outcard').style.display='none';lklist.innerHTML='';acc.innerHTML='';sch.innerHTML='';qlist.innerHTML='';$('qlistcard').style.display='none';qmsg.innerHTML='';qstatus.textContent='';setBadge(0)}
 async function unlock(){
   if(!needPw())return;
   var ok=await loadChannels();
@@ -1389,7 +1481,7 @@ $('clearposted').addEventListener('click',async function(){
 var qInfo=null,qOffset=0,qDueTimer=null;
 function pad2(n){return (n<10?'0':'')+n}
 function fmtLeft(ms){var t=Math.max(0,Math.floor(ms/1000));return pad2(Math.floor(t/3600))+':'+pad2(Math.floor((t%3600)/60))+':'+pad2(t%60)}
-function setTimer(g){qInfo=g;qOffset=g.serverNow-Date.now();var a=g.accounts||[];$('qacc').textContent=a.length?('Posts to '+a.length+' account'+(a.length===1?'':'s')+': '+a.map(function(n){return '@'+n}).join(', ')):'No accounts in this channel yet';drawTimer()}
+function setTimer(g){qInfo=g;qOffset=g.serverNow-Date.now();var a=g.accounts||[];$('qacc').textContent=a.length?('Posts to '+a.length+' account'+(a.length===1?'':'s')+': '+a.map(function(n){return '@'+n}).join(', ')):'No accounts in this channel yet';var fq=$('qfree');if(g.freeMB===null||g.freeMB===undefined){fq.textContent=''}else{fq.textContent='Storage free: '+g.freeMB+' MB'+(g.freeMB<150?' (low)':'');fq.style.color=g.freeMB<150?'#d92d20':''}drawTimer()}
 function drawTimer(){
   var tl=$('qtl'),tt=$('qtt'),ts=$('qts');
   if(!qInfo){return}
@@ -1574,6 +1666,9 @@ async function loadScheduled(){
 </script>
 </body></html>`);
 });
+
+cleanupFiles(true);
+setInterval(() => cleanupFiles(false), 15 * 60 * 1000);
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => console.log('Running on port ' + port));
